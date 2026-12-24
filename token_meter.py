@@ -27,6 +27,11 @@ from urllib.request import urlopen
 # Series order is shared with the dashboard: thinking, text/tool output, fresh input,
 # cache write, cache read.
 FIELDS = ("think", "out", "in", "cw", "cr")
+# Every bucket / message vector is FIELDS plus one more slot holding the response's list
+# price in $ (see list_cost). It rides along so it is spread, split by model/project and
+# pruned exactly like the tokens it belongs to; it is never sent as a token series.
+COST = len(FIELDS)
+VEC_LEN = COST + 1
 SEC_KEEP = 2 * 3600          # per-second buckets kept in memory
 HISTORY_KEEP = 8 * 86400     # per-minute buckets / message index kept in memory
 MAX_SPREAD = 300             # longest window a single response is spread over (s)
@@ -48,126 +53,206 @@ RANGES = {
 }
 
 # $/MTok, per model: base input, output (thinking + text/tool calls both bill at this
-# rate), cache write, cache read. Source: platform.claude.com/docs/en/about-claude/
-# pricing (checked 2026-09-18).
+# rate) and cache read. Source: platform.claude.com/docs/en/about-claude/pricing
+# (checked 2026-12-24). Cache writes aren't listed because they are the same multiple of
+# base input on every model (CACHE_WRITE_5M / CACHE_WRITE_1H); cache reads are, because
+# they aren't: 0.1x base input on most models, 0.05x on Opus/Sonnet 5.5 and 5.6, 0.025x
+# on Fable/Mythos 5.1 and 5.2.
+#
+# `long` = (prompt tokens, multiplier): a request whose whole prompt (fresh + cache write
+# + cache read) is over the threshold pays every rate times the multiplier. Only Haiku 5.5
+# has one; every other 1M-window model is flat across the window.
 #
 # This is a *seed*, not the source of truth, and nobody needs to keep it current.
-# Meter._rates() calibrates it against Claude Code's own accounting, which Claude Code
-# writes into every transcript as `type: "cost-state"` entries priced with the rates
-# built into its own release — so once a model has real history here, its rate comes
-# from that, and a stale entry (or a missing one) is corrected at runtime with no edit,
-# no push and no pull. The table is what you see for a model with under $1 of history
-# on this machine, or on a Claude Code too old to write cost-state. Prices as of the
-# date above; it's still worth bumping now and then so a fresh install starts close.
+# Meter._rates() checks it against Claude Code's own accounting, which Claude Code writes
+# into every transcript as `type: "cost-state"` entries priced with the rates built into
+# its own release — so once a model has real history here, a stale entry (or a missing
+# one) is corrected at runtime with no edit, no push and no pull. The table is what you
+# see for a model with under $1 of history on this machine, or on a Claude Code too old
+# to write cost-state. It's still worth bumping now and then so a fresh install starts
+# close, and because the correction is one factor per model: it fixes totals, not a wrong
+# ratio between two rates (Sonnet 5.5 sat here with twice its real cache-read price).
 #
-# `cw` is the **1-hour** TTL cache-write rate (2x base input), not the 5-minute one
-# (1.25x). This started as the opposite assumption and was measurably wrong: every
-# cache write in every transcript on this machine (7001 of 7001, across 5 models)
-# carries `usage.cache_creation.ephemeral_1h_input_tokens`, i.e. Claude Code caches
-# at 1h. Checked against the cost-state totals of every session on this machine
-# (2026-09-20, 11 sessions): at the 5m rate this table lands 11.7% under Claude Code's
-# number, at the 1h rate 0.8% over (Haiku exact, Sonnet 0.2%, Opus 2.5%). That Opus
-# residual is one session (10 days old; +6.4% on Opus) — every other session matches
-# to 0.00%, and the cause isn't known. If a mixed workload ever matters, the
-# per-response 5m/1h split is right there in `usage.cache_creation` — it would need a
-# 6th entry in FIELDS to carry through the buckets.
+# Checked 2026-12-24 against every cost-state on this machine: Opus 5.5 and Sonnet 5.5
+# reproduce Claude Code's figure to the 4th decimal; Haiku 5.5 lands between its two
+# tiers, which is as far as those records can confirm it (they don't split by tier).
 #
 # Not counted: web search, billed per request ($10/1k) rather than per token. It's in
-# the transcript as `usage.server_tool_use.web_search_requests` if it ever matters —
-# it accounts for the whole residual on search-heavy models (29 searches = $0.29).
+# the transcript as `usage.server_tool_use.web_search_requests` if it ever matters.
 #
 # A model that is neither here nor in Claude Code's cost records (or "<synthetic>",
 # its placeholder for non-model-generated entries) costs $0 rather than erroring.
 # This is an estimate of equivalent pay-as-you-go API cost for comparison, not a real
-# bill — Claude Pro/Max subscriptions aren't metered per token.
+# bill — Claude Pro/Max/Ultra subscriptions aren't metered per token.
 PRICING = {
-    "claude-opus-5-5":   {"in": 4.00,  "out": 20.00, "cw": 8.00,  "cr": 0.20},
-    "claude-opus-5":     {"in": 5.00,  "out": 25.00, "cw": 10.00, "cr": 0.50},
-    "claude-opus-4-8":   {"in": 5.00,  "out": 25.00, "cw": 10.00, "cr": 0.50},
-    # Same numbers as Sonnet 5 (checked, not assumed) — the sequel didn't reprice.
-    "claude-sonnet-5-5": {"in": 2.00,  "out": 10.00, "cw": 4.00,  "cr": 0.20},
-    "claude-sonnet-5":   {"in": 2.00,  "out": 10.00, "cw": 4.00,  "cr": 0.20},
-    "claude-fable-5":    {"in": 10.00, "out": 50.00, "cw": 20.00, "cr": 1.00},
-    # Claude Code runs small background calls (conversation titles and the like) on
-    # Haiku; cheap, but it was silently free before it had an entry.
-    "claude-haiku-4-5":  {"in": 1.00, "out": 5.00,  "cw": 2.00,  "cr": 0.10},
+    "claude-opus-5-6":   {"in": 4.00,  "out": 20.00, "cr": 0.20},
+    "claude-opus-5-5":   {"in": 4.00,  "out": 20.00, "cr": 0.20},
+    "claude-opus-5":     {"in": 5.00,  "out": 25.00, "cr": 0.50},
+    "claude-opus-4-8":   {"in": 5.00,  "out": 25.00, "cr": 0.50},
+    "claude-opus-4-7":   {"in": 5.00,  "out": 25.00, "cr": 0.50},
+    "claude-opus-4-6":   {"in": 5.00,  "out": 25.00, "cr": 0.50},
+    "claude-opus-4-5":   {"in": 5.00,  "out": 25.00, "cr": 0.50},
+    "claude-sonnet-5-6": {"in": 2.00,  "out": 10.00, "cr": 0.10},
+    "claude-sonnet-5-5": {"in": 2.00,  "out": 10.00, "cr": 0.10},
+    "claude-sonnet-5":   {"in": 2.00,  "out": 10.00, "cr": 0.20},
+    "claude-sonnet-4-6": {"in": 3.00,  "out": 15.00, "cr": 0.30},
+    "claude-fable-5-2":  {"in": 8.00,  "out": 40.00, "cr": 0.20},
+    "claude-fable-5-1":  {"in": 10.00, "out": 50.00, "cr": 0.25},
+    "claude-fable-5":    {"in": 10.00, "out": 50.00, "cr": 1.00},
+    "claude-mythos-5-2": {"in": 8.00,  "out": 40.00, "cr": 0.20},
+    "claude-mythos-5-1": {"in": 10.00, "out": 50.00, "cr": 0.25},
+    "claude-mythos-5":   {"in": 10.00, "out": 50.00, "cr": 1.00},
+    "claude-haiku-5-5":  {"in": 0.10,  "out": 0.50,  "cr": 0.01, "long": (100_000, 5.0)},
+    "claude-haiku-4-5":  {"in": 1.00,  "out": 5.00,  "cr": 0.10},
 }
-# Precomputed per-token $ rate in FIELDS order (think, out, in, cw, cr) — thinking
-# bills as output, so it reuses the "out" rate.
-PRICE_VEC = {
-    m: (p["out"] / 1e6, p["out"] / 1e6, p["in"] / 1e6, p["cw"] / 1e6, p["cr"] / 1e6)
-    for m, p in PRICING.items()
-}
-# Every model in PRICING except Opus 5.5 prices output, cache write and cache read at
-# these same multiples of its base input rate. Used only to price a model the table has
-# never heard of, from nothing but its total cost in Claude Code's records (see
-# Meter._rates) — that has to assume some shape, and this is the one most listed models
-# share. Opus 5.5 breaks the cache-read part of it (0.05x base input, not 0.1x — the
-# only model on Anthropic's pricing page that isn't 0.1x, aside from Fable/Mythos 5.1's
-# 0.025x), which is exactly why it has its own PRICING entry rather than being priced
-# from this shape: a brand-new model can't be assumed to share it just because past ones
-# did.
-PRICE_SHAPE = {"out": 5.0, "cw": 2.0, "cr": 0.1}
+# Cache-write price as a multiple of base input, by cache lifetime. Which one applies is
+# per response, in `usage.cache_creation`: on a subscription Claude Code caches the main
+# conversation for 1 hour and nearly everything else (subagents, compaction, titles) for
+# 5 minutes, and drops the main conversation to 5 minutes on usage credits or an API key
+# (code.claude.com/docs/en/prompt-caching). Pricing every write at 1h, as this did when
+# only main-thread writes had been seen, overcharges subagent writes by 60%.
+CACHE_WRITE_5M = 1.25
+CACHE_WRITE_1H = 2.0
+# Multipliers on every rate of a response, reported in its own `usage`: fast mode
+# (`speed: "fast"`) and US-only inference (`inference_geo: "us"`).
+FAST_MULT = 2.0
+US_GEO_MULT = 1.1
+# Assumed rates for a model the table has never heard of, in units of its base input
+# price. Meter._rates derives that base price from Claude Code's cost records; this only
+# decides how the total is distributed over token types. Output at 5x holds for every
+# model on the pricing page; cache read doesn't (see PRICING) and 0.05x is what the
+# latest Opus and Sonnet use.
+PRICE_SHAPE = {"in": 1.0, "out": 5.0, "cr": 0.05}
 
-# Context window size (tokens), per model — the only thing the "context filling up"
-# hint needs: compare a request's ctx (fresh input + cache write + cache read, already
-# computed for the per-request chart) against this. NOT "the standard 200k window":
-# measured against every transcript on this machine, prompts routinely run far past
-# 200k on all three models in regular use (830k Sonnet 5, 747k Opus 5, 685k Opus 4.8;
-# ~2000 requests over 200k), i.e. Claude Code is using the 1M long-context mode. A
-# 200k table therefore reported ">100% of the window" as an ordinary state, which is
-# exactly the cry-wolf failure that makes a warning worth ignoring. Nothing in the
-# transcript states the active window, so this errs large deliberately: the cost is
-# that an account *without* long-context gets warned later than it could, which is
-# the better failure. A model with no entry here just doesn't get the hint, same
-# fallback style as PRICING. See also the >100% backstop in renderHints().
+# Context window size (tokens), per model. Every current model runs with its 1M window
+# by default in Claude Code; Opus/Sonnet 4.6 reach it only through their `[1m]` variant.
+# Nothing in the transcript states the active window, so this errs large deliberately. A
+# model with no entry here just doesn't get the "context filling up" hint. See also the
+# >100% backstop in renderHints().
 CONTEXT_LIMITS = {
+    "claude-opus-5-6":   1_000_000,
     "claude-opus-5-5":   1_000_000,
     "claude-opus-5":     1_000_000,
     "claude-opus-4-8":   1_000_000,
+    "claude-opus-4-7":   1_000_000,
+    "claude-opus-4-6":   1_000_000,
+    "claude-opus-4-5":     200_000,
+    "claude-sonnet-5-6": 1_000_000,
     "claude-sonnet-5-5": 1_000_000,
     "claude-sonnet-5":   1_000_000,
+    "claude-sonnet-4-6": 1_000_000,
+    "claude-fable-5-2":  1_000_000,
+    "claude-fable-5-1":  1_000_000,
     "claude-fable-5":    1_000_000,
+    "claude-mythos-5-2": 1_000_000,
+    "claude-mythos-5-1": 1_000_000,
+    "claude-mythos-5":   1_000_000,
+    "claude-haiku-5-5":  1_000_000,
+    "claude-haiku-4-5":    200_000,
 }
+# Where Claude Code compacts by default, which since v2.1.334 is well short of the window:
+# `auto` is 400k on models with a native 1M window (code.claude.com/docs/en/model-config).
+# That is the limit a conversation actually runs into, so the hint measures against it —
+# 70% of 1M is never reached by a session that compacts at 400k. The setting itself isn't
+# in the transcript, so a model seen past this size on the main thread is taken to be
+# running with a larger window and falls back to CONTEXT_LIMITS (Meter.snapshot).
+AUTO_COMPACT_WINDOW = 400_000
+AUTO_COMPACT_OVERRIDES = {"claude-opus-4-6": 200_000, "claude-sonnet-4-6": 200_000}
 
-# A model's legend color, fixed by family rather than by first-used order (see
-# Meter.snapshot's `model_colors`) — one of the five `--m1`..`--m5` CSS slots the
-# dashboard defines. Deliberately hardcoded: an order-based slot changed color
-# whenever a model aged out of the retention window (a session holding a model's
-# earliest surviving message rolling past 8 days old re-ranked everyone), which
-# read as "Sonnet is sometimes red, sometimes green" across relaunches days apart.
-# A model not listed here (a brand-new family, or "<synthetic>", which never
-# reaches this table since it's never added to Meter.models) gets grey instead of
-# a slot some known model already owns.
+# A model's legend color slot (`--m1`..`--m5` in the dashboard), fixed by model line
+# rather than by first-used order: an order-based slot changed color whenever a model
+# aged out of the retention window, which read as "Sonnet is sometimes red, sometimes
+# green" across relaunches days apart. Opus has two slots, since it's the default model
+# and two versions of it are the most likely pair to be in use at once.
+#
+# Listed newest first within a line, because there are more models than slots: when two
+# live models share one, the newer keeps it and the older goes grey (see _color_slots) —
+# the same color twice would claim they're the same model. An unlisted model is grey.
 MODEL_COLOR_SLOT = {
-    "claude-haiku-4-5": 0,
-    "claude-sonnet-5":  1,
-    "claude-opus-5":    2,
-    "claude-opus-4-8":  3,
-    "claude-fable-5":   4,
+    "claude-haiku-5-5":  0,
+    "claude-haiku-4-5":  0,
+    "claude-sonnet-5-6": 1,
+    "claude-sonnet-5-5": 1,
+    "claude-sonnet-5":   1,
+    "claude-sonnet-4-6": 1,
+    "claude-opus-5-6":   2,
+    "claude-opus-5-5":   3,
+    "claude-opus-5":     2,
+    "claude-opus-4-8":   3,
+    "claude-opus-4-7":   2,
+    "claude-opus-4-6":   3,
+    "claude-opus-4-5":   2,
+    "claude-fable-5-2":  4,
+    "claude-fable-5-1":  4,
+    "claude-fable-5":    4,
 }
 
 
 def _model_key(model):
     """Table lookup key for a model id. Claude Code reports some models with a release
-    date suffix (`claude-haiku-4-5-20251001`) and some without (`claude-sonnet-5`);
-    without stripping it, a dated id silently misses PRICING and prices as free."""
-    return re.sub(r"-\d{8}$", "", model or "")
+    date suffix (`claude-haiku-4-5-20251001`) and some without (`claude-sonnet-5`), and
+    selects some long-context variants with a `[1m]` one; without stripping them, such an
+    id silently misses PRICING and prices as free."""
+    return re.sub(r"(-\d{8})?(\[1m\])?$", "", model or "", count=1)
 
 
-def _bucket_cost(model_bucket, rates):
-    """$ cost of a {model: [5 floats]} bucket (as stored per second/minute, optionally
-    per project), summed across whichever models are priced. `rates` is Meter._rates()'s
-    {model key: per-token $ in FIELDS order}. Unpriced models (unknown ids,
+def _color_slots(models):
+    """{model id: color slot or None} for the live models, newest claimant of a slot first."""
+    live = {_model_key(m) for m in models}
+    owner = {}
+    for key, slot in MODEL_COLOR_SLOT.items():
+        if key in live:
+            owner.setdefault(slot, key)
+    slots = {key: slot for slot, key in owner.items()}
+    return {m: slots.get(_model_key(m)) for m in models}
+
+
+def _token_cost(price, out, inp, cw5, cw1h, cr):
+    """$ for these tokens at a PRICING-shaped entry's base rates, before any multiplier."""
+    base = price["in"]
+    return (
+        out * price["out"] + inp * base
+        + cw5 * base * CACHE_WRITE_5M + cw1h * base * CACHE_WRITE_1H + cr * price["cr"]
+    ) / 1e6
+
+
+def list_cost(model, usage, is_sub=False):
+    """`(cost, multiplier)` of one response at list price. The multiplier (long prompt,
+    fast mode, US inference) is already in the cost; it's returned so Meter._rates knows
+    how far above base rates this model's usage can go. An unlisted model is priced at
+    PRICE_SHAPE, i.e. relative to a $1/MTok input rate, for _rates to scale."""
+    def get(key):
+        return _num(usage.get(key))
+
+    cw, split = get("cache_creation_input_tokens"), usage.get("cache_creation") or {}
+    if "ephemeral_5m_input_tokens" in split or "ephemeral_1h_input_tokens" in split:
+        cw1h = min(_num(split.get("ephemeral_1h_input_tokens")), cw)
+    else:
+        cw1h = 0 if is_sub else cw   # not reported: Claude Code's subscription defaults
+    inp, cr = get("input_tokens"), get("cache_read_input_tokens")
+    price = PRICING.get(_model_key(model))
+    mult = 1.0
+    if price:
+        # Not for an unlisted model: its rate is derived from a total that already
+        # includes any premium, so applying one here would count it twice.
+        threshold, factor = price.get("long", (math.inf, 1.0))
+        if inp + cw + cr > threshold:
+            mult *= factor
+        if usage.get("speed") == "fast":
+            mult *= FAST_MULT
+        if usage.get("inference_geo") == "us":
+            mult *= US_GEO_MULT
+    return _token_cost(price or PRICE_SHAPE, get("output_tokens"), inp, cw - cw1h, cw1h, cr) * mult, mult
+
+
+def _bucket_cost(model_bucket, scales):
+    """$ cost of a {model: vector} bucket (as stored per second/minute, optionally per
+    project), summed across whichever models are priced. `scales` is Meter._rates()'s
+    {model key: factor on the list price in the COST slot}. Unpriced models (unknown ids,
     "<synthetic>") contribute $0 rather than raising."""
     if not model_bucket:
         return 0.0
-    total = 0.0
-    for model, vec in model_bucket.items():
-        rate = rates.get(_model_key(model))
-        if rate:
-            total += sum(v * r for v, r in zip(vec, rate))
-    return total
+    return sum(vec[COST] * scales.get(_model_key(model), 0.0) for model, vec in model_bucket.items())
 
 
 def _num(value):
@@ -241,12 +326,12 @@ def request_kind(msg):
 
 
 def _sum_models(model_bucket):
-    """Collapse a {model: [5 floats]} bucket (as stored per project) into one vector."""
-    out = [0.0] * 5
+    """Collapse a {model: vector} bucket (as stored per project) into one vector."""
+    out = [0.0] * VEC_LEN
     if not model_bucket:
         return out
     for vec in model_bucket.values():
-        for i in range(5):
+        for i in range(VEC_LEN):
             out[i] += vec[i]
     return out
 
@@ -261,21 +346,24 @@ class Meter:
         # purely for comparison ("am I getting more than $X of value"), not a budget.
         self.subscription_price = subscription_price
         self.lock = threading.Lock()
-        self.sec = {}      # epoch second -> [5 floats]
-        self.minute = {}   # epoch minute -> [5 floats]
-        self.sec_model = {}      # epoch second -> {model: [5 floats]}
-        self.minute_model = {}   # epoch minute -> {model: [5 floats]}
-        self.sec_pm = {}      # epoch second -> {project: {model: [5 floats]}}
-        self.minute_pm = {}   # epoch minute -> {project: {model: [5 floats]}}
+        # "vector" below is VEC_LEN floats: tokens in FIELDS order, then list price in $.
+        self.sec = {}      # epoch second -> vector
+        self.minute = {}   # epoch minute -> vector
+        self.sec_model = {}      # epoch second -> {model: vector}
+        self.minute_model = {}   # epoch minute -> {model: vector}
+        self.sec_pm = {}      # epoch second -> {project: {model: vector}}
+        self.minute_pm = {}   # epoch minute -> {project: {model: vector}}
         self.models = []          # model ids, fixed order by first-used timestamp (categorical color slot)
         self.model_first_ts = {}  # model id -> earliest timestamp seen (for ordering self.models)
         self.projects = {}        # project key -> {"label": cwd or dir name, "first_ts": ts}
         self.project_models = {}  # project key -> set of model ids seen in that project
         self.events = []   # [ts, kind, extra, project] for session/model/compact/clear markers
         self.msgs = {}     # message id -> [start, end, vector, model, project, is_subagent]
-        # transcript path -> {model: (token cost $, out, in, cache write, cache read)}, the
-        # latest of Claude Code's own per-model accounting for that session (see _rates)
+        # transcript path -> {model: (token cost $, out, in, 5m cache write, 1h cache write,
+        # cache write of unreported lifetime, cache read)}, the latest of Claude Code's own
+        # per-model accounting for that session (see _rates)
         self.cost_state = {}
+        self.premium = {}  # model key -> highest list_cost multiplier seen on a response
         self.files = {}    # path -> [offset, partial line, last timestamp, ...]
         self.last_activity = 0.0
         self._last_discover = 0.0
@@ -299,23 +387,38 @@ class Meter:
             if frac <= 0 or t_bucket < cutoff:
                 continue
             add = [v * frac * sign for v in vec]
-            sb = self.sec.setdefault(t_bucket, [0.0] * 5)
-            mb = self.minute.setdefault(t_bucket // 60, [0.0] * 5)
-            for i in range(5):
+            sb = self.sec.setdefault(t_bucket, [0.0] * VEC_LEN)
+            mb = self.minute.setdefault(t_bucket // 60, [0.0] * VEC_LEN)
+            for i in range(VEC_LEN):
                 sb[i] += add[i]
                 mb[i] += add[i]
             if model:
-                msb = self.sec_model.setdefault(t_bucket, {}).setdefault(model, [0.0] * 5)
-                mmb = self.minute_model.setdefault(t_bucket // 60, {}).setdefault(model, [0.0] * 5)
-                for i in range(5):
+                msb = self.sec_model.setdefault(t_bucket, {}).setdefault(model, [0.0] * VEC_LEN)
+                mmb = self.minute_model.setdefault(t_bucket // 60, {}).setdefault(model, [0.0] * VEC_LEN)
+                for i in range(VEC_LEN):
                     msb[i] += add[i]
                     mmb[i] += add[i]
             if project and model:
-                psb = self.sec_pm.setdefault(t_bucket, {}).setdefault(project, {}).setdefault(model, [0.0] * 5)
-                pmb = self.minute_pm.setdefault(t_bucket // 60, {}).setdefault(project, {}).setdefault(model, [0.0] * 5)
-                for i in range(5):
+                psb = self.sec_pm.setdefault(t_bucket, {}).setdefault(project, {}).setdefault(model, [0.0] * VEC_LEN)
+                pmb = self.minute_pm.setdefault(t_bucket // 60, {}).setdefault(project, {}).setdefault(model, [0.0] * VEC_LEN)
+                for i in range(VEC_LEN):
                     psb[i] += add[i]
                     pmb[i] += add[i]
+
+    @staticmethod
+    def _cost_state_row(u):
+        cw = _num(u.get("cacheCreationInputTokens"))
+        cw5 = _num(u.get("cacheCreationEphemeral5mInputTokens"))
+        cw1h = _num(u.get("cacheCreationEphemeral1hInputTokens"))
+        return (
+            _num(u.get("costUSD")) - _num(u.get("webSearchRequests")) * WEB_SEARCH_COST,
+            _num(u.get("outputTokens")),
+            _num(u.get("inputTokens")),
+            cw5,
+            cw1h,
+            max(cw - cw5 - cw1h, 0),   # older Claude Code: total only, no split
+            _num(u.get("cacheReadInputTokens")),
+        )
 
     def _line(self, raw, state):
         if not raw.strip():
@@ -336,13 +439,7 @@ class Meter:
             # Checked before the timestamp guard below: these entries carry no
             # timestamp, so anything after that guard never sees them.
             self.cost_state[state[7]] = {
-                model: (
-                    _num(u.get("costUSD")) - _num(u.get("webSearchRequests")) * WEB_SEARCH_COST,
-                    _num(u.get("outputTokens")),
-                    _num(u.get("inputTokens")),
-                    _num(u.get("cacheCreationInputTokens")),
-                    _num(u.get("cacheReadInputTokens")),
-                )
+                model: self._cost_state_row(u)
                 for model, u in entry["modelUsage"].items()
                 if isinstance(u, dict)
             }
@@ -371,7 +468,6 @@ class Meter:
             # tool_use), each carrying the response's final usage, so they only reach
             # the file once the response is complete. Count it once, spread from the
             # prompt/tool result that triggered it to its last block.
-            vec = usage_vector(msg["usage"])
             model = msg.get("model") or "unknown"
             # Claude Code marks every entry belonging to a spawned subagent (Task tool)
             # `isSidechain: true`, whether it's inline in the main transcript (older
@@ -382,6 +478,8 @@ class Meter:
             # context-size-per-request chart made a healthy, steady conversation look like
             # it was sawing wildly between unrelated sizes. See CLAUDE.md.
             is_sub = bool(entry.get("isSidechain"))
+            cost, premium = list_cost(model, msg["usage"], is_sub)
+            vec = usage_vector(msg["usage"]) + (cost,)
             # Claude Code writes its own messages ("No response requested.", API errors,
             # "Login expired") as assistant entries with model "<synthetic>" and no
             # tokens at all — 5 of 5 in every transcript on this machine. It isn't a
@@ -397,6 +495,8 @@ class Meter:
                     self.models.append(model)
                 self.model_first_ts[model] = min(self.model_first_ts.get(model, ts), ts)
                 self.project_models.setdefault(project, set()).add(model)
+                key = _model_key(model)
+                self.premium[key] = max(self.premium.get(key, 1.0), premium)
                 rec = self.msgs.get(msg["id"])
                 if rec is None:
                     start = state[2] if state[2] and state[2] <= ts else ts - 1
@@ -541,19 +641,28 @@ class Meter:
     # --- queries ---------------------------------------------------------------
 
     def _rates(self):
-        """Effective per-token $ rates (FIELDS order) for every priced model, plus where
-        each one came from: `({model key: rates}, {model key: note})`. Caller holds the lock.
+        """Factor on the list price in each bucket's COST slot, for every priced model,
+        plus where it came from: `({model key: factor}, {model key: note})`. Caller holds
+        the lock.
 
         PRICING is only a seed. Claude Code prices each session with the rates compiled
         into its own release and writes the result to the transcript, so those records
         are a local, network-free feed of *current* pricing that updates whenever Claude
         Code does. For every model with enough history in them:
 
-          - listed in PRICING: scale its rates by (Claude Code's cost) / (the table's cost
-            for the same tokens). A ratio needs no assumption about how the pricing is
-            structured, so it survives a change to the cache multiples, not just the base
-            rate. One scalar can't fix a bucket whose token mix differs from the model's
-            overall mix, so totals come out right and individual buckets approximately.
+          - listed in PRICING: factor = (Claude Code's cost) / (the table's cost for the
+            same tokens). One scalar can't fix a bucket whose token mix differs from the
+            model's overall mix, so after a price change totals come out right and
+            individual buckets approximately.
+
+            The records total a whole session, so they don't say how much of it was
+            billed at a premium (long prompts, fast mode, US inference — see list_cost),
+            nor, from an older Claude Code, how cache writes split by lifetime. Where that
+            matters the table's cost is a range, not a number: Claude Code's figure inside
+            it means the table is consistent and is left alone ("range"), and outside it
+            the factor is taken from the nearer end. Dividing by the base-rate cost
+            instead would read Haiku 5.5's long-prompt tier as a price rise and then
+            charge it twice, since each response's own cost already includes it.
           - not listed: derive the base input rate from Claude Code's cost outright,
             assuming PRICE_SHAPE. Without this a new model prices as $0 until someone
             edits the table.
@@ -564,34 +673,36 @@ class Meter:
         totals = {}
         for usage in self.cost_state.values():
             for model, vals in usage.items():
-                agg = totals.setdefault(_model_key(model), [0.0] * 5)
+                agg = totals.setdefault(_model_key(model), [0.0] * len(vals))
                 for i, v in enumerate(vals):
                     agg[i] += v
-        rates = dict(PRICE_VEC)
-        notes = {key: {"source": "table"} for key in PRICE_VEC}
-        for key, (theirs, out, inp, cw, cr) in totals.items():
+        scales = {key: 1.0 for key in PRICING}
+        notes = {key: {"source": "table"} for key in PRICING}
+        for key, (theirs, out, inp, cw5, cw1h, cw_any, cr) in totals.items():
             if theirs <= 0:
                 continue
-            seed = PRICE_VEC.get(key)
-            if seed:
-                ours = out * seed[1] + inp * seed[2] + cw * seed[3] + cr * seed[4]
-                if theirs < CALIBRATE_MIN_USD or ours <= 0:
+            price = PRICING.get(key)
+            if price:
+                # A subagent file can be too old to have been read while its session's
+                # records weren't, so a model's own long-prompt tier always counts.
+                premium = max(self.premium.get(key, 1.0), price.get("long", (0, 1.0))[1])
+                low = _token_cost(price, out, inp, cw5 + cw_any, cw1h, cr)
+                high = _token_cost(price, out, inp, cw5, cw1h + cw_any, cr) * premium
+                if theirs < CALIBRATE_MIN_USD or low <= 0:
                     continue
-                factor = theirs / ours
-                rates[key] = tuple(r * factor for r in seed)
+                if high > low * 1.001 and low * 0.97 <= theirs <= high * 1.03:
+                    notes[key] = {"source": "range"}
+                    continue
+                factor = theirs / (low if theirs < low else high)
+                scales[key] = factor
                 notes[key] = {"source": "calibrated", "factor": factor}
             else:
-                # Everything expressed in units of base input tokens, so the cost divides out.
-                units = inp + out * PRICE_SHAPE["out"] + cw * PRICE_SHAPE["cw"] + cr * PRICE_SHAPE["cr"]
+                units = _token_cost(PRICE_SHAPE, out, inp, cw5, cw1h + cw_any, cr)
                 if units <= 0:
                     continue
-                base = theirs / units
-                rates[key] = (
-                    base * PRICE_SHAPE["out"], base * PRICE_SHAPE["out"], base,
-                    base * PRICE_SHAPE["cw"], base * PRICE_SHAPE["cr"],
-                )
-                notes[key] = {"source": "derived", "input_per_mtok": base * 1e6}
-        return rates, notes
+                scales[key] = theirs / units   # PRICE_SHAPE is per $1/MTok of base input
+                notes[key] = {"source": "derived", "input_per_mtok": theirs / units}
+        return scales, notes
 
     def snapshot(self, range_key, project_key=None):
         span, bucket = RANGES.get(range_key, RANGES["1h"])
@@ -692,9 +803,13 @@ class Meter:
             # context has nothing to do with the main thread's, and during heavy parallel
             # subagent use one of them is often the single most recent message overall.
             newest = None
+            largest = {}   # model key -> biggest main-thread prompt in the history window
             for rec in self.msgs.values():
                 if rec[5]:
                     continue
+                ctx = rec[2][2] + rec[2][3] + rec[2][4]
+                key = _model_key(rec[3])
+                largest[key] = max(largest.get(key, 0), ctx)
                 if (proj is None or rec[4] == proj) and (newest is None or rec[1] > newest[1]):
                     newest = rec
             # How each visible model got its price (see _rates), so the cost card can say
@@ -714,6 +829,14 @@ class Meter:
             context_limits = {
                 m: CONTEXT_LIMITS[_model_key(m)] for m in self.models if _model_key(m) in CONTEXT_LIMITS
             }
+            # Only where compaction is the nearer limit, and not for a model that has already
+            # gone past it — that one is running with a larger window than the default.
+            compact_windows = {}
+            for m, limit in context_limits.items():
+                key = _model_key(m)
+                window = AUTO_COMPACT_OVERRIDES.get(key, AUTO_COMPACT_WINDOW)
+                if window < limit and largest.get(key, 0) <= window:
+                    compact_windows[m] = window
             latest_request = newest and {
                 "t": round(newest[1], 1),
                 "ctx": round(newest[2][2] + newest[2][3] + newest[2][4]),
@@ -753,6 +876,7 @@ class Meter:
                 "subscription_price": self.subscription_price,
                 "pricing": pricing,
                 "context_limits": context_limits,
+                "compact_windows": compact_windows,
                 "cache15m": {"cw": round(max(cache15_cw, 0.0)), "cr": round(max(cache15_cr, 0.0))},
                 # `models` is what the selected project used; `model_order` is every live
                 # model, first-used order — display order only, not colour (see
@@ -762,9 +886,9 @@ class Meter:
                 "models": [m for m in model_order if m in models_in_scope],
                 "model_order": model_order,
                 # A model's colour slot (index into the dashboard's --m1..--m5), fixed by
-                # model family via MODEL_COLOR_SLOT rather than derived from model_order —
-                # see that table's comment for why. null means "no fixed slot", grey.
-                "model_colors": {m: MODEL_COLOR_SLOT.get(_model_key(m)) for m in self.models},
+                # model line via MODEL_COLOR_SLOT rather than derived from model_order — see
+                # that table's comment for why. null means "no slot of its own", grey.
+                "model_colors": _color_slots(self.models),
                 "series_model": {
                     m: {"out": [round(v, 2) for v in s["out"]], "in": [round(v, 2) for v in s["in"]]}
                     for m, s in series_model.items()
