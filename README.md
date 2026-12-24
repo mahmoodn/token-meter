@@ -61,22 +61,26 @@ cache (cache read, cheap) rather than being rewritten (cache write) or sent fres
 
 A banner appears above the tiles only when it's worth interrupting you:
 
-- **Context is filling up** — amber at 70%, red at 90% of the model's context window,
-  measured on your most recent request. A big context makes every turn slower and more
-  expensive; run `/compact` to summarize it, or `/clear` to start fresh.
+- **Context is filling up** — amber at 70%, red at 90% of the size at which Claude Code
+  compacts by default (400k tokens on current models), measured on your most recent
+  request. A big context makes every turn slower and more expensive; run `/compact` to
+  summarize it, or `/clear` to start fresh.
 - **Cache is being rewritten often** — in the last 15 minutes, far more tokens were
   written to cache than read back from it. That usually means you're switching models
-  (`/model`) or clearing (`/clear`) a lot: each switch forces the whole context to be
-  cached again from scratch. Staying on one model within a session lets the cache pay
-  off.
-These are rules of thumb built from your own numbers, not Claude's own alerts. The
-context limits come from a `CONTEXT_LIMITS` table baked into `token_meter.py`, set to
-1M tokens (Claude Code's long-context mode) — edit it there if Anthropic changes a
-window or your account uses the smaller 200k one, in which case you'd want the warning
-sooner. If a request is ever larger than its model's listed window, the table is out of
-date rather than you being in trouble, so the hint stays quiet instead. (The banner
-in the screenshot at the top was taken against a 200k window, which is what you'd see
-after editing the table down.)
+  (`/model`) or toggling `/fast`, or coming back after the cache expired (1 hour for
+  your main conversation on a subscription, 5 minutes for subagents): each forces the
+  whole context to be cached again from scratch. Staying on one model within a session
+  lets the cache pay off.
+
+These are rules of thumb built from your own numbers, not Claude's own alerts. Claude
+Code doesn't record its auto-compact setting in the transcripts, so the meter assumes
+the default. Once it sees your main conversation go past that size on a model, it takes
+it that you raised the limit (`/autocompact 1M`) and measures against the model's full
+context window instead. Both sizes are in `token_meter.py` (`AUTO_COMPACT_WINDOW` and
+`CONTEXT_LIMITS`) — edit them if you've set a smaller one. If a request is ever larger
+than its model's listed window, the table is out of date rather than you being in
+trouble, so the hint stays quiet instead. (The banner in the screenshot at the top was
+taken against a 200k window, which is what you'd see after editing the table down.)
 
 ### The tiles
 
@@ -133,11 +137,12 @@ card only appears once you've used more than one model in the last 8 days (for e
 after `/model`); a model you haven't touched in that long drops off the list. Each model
 keeps the same color everywhere — in both charts here, on the context-size chart,
 whichever project you have selected, and across relaunches (color is fixed by model
-family, not by the order you've used them in). There are five model colors; a sixth
-model or more shares grey rather than repeating a color, until a newer build adds it
-its own slot — see [Keeping it up to date](#keeping-it-up-to-date). Use it to see
-how much each model contributed — for example, how much work happened on Opus (planning) versus Sonnet
-(executing).
+line, not by the order you've used them in). There are five model colors: one each for
+Haiku, Sonnet and Fable, and two for Opus. If you've used two versions that share one —
+Sonnet 5.5 and 5.6, say — the newer keeps the color and the older turns grey until it
+drops off the list, rather than both looking like the same model. Use it to see how much
+each model contributed — for example, how much work happened on Opus (planning) versus
+Sonnet (executing).
 
 <img width="900" alt="By model charts and the context-size-per-request chart, both colored per model" src="docs/img/p3.png" />
 
@@ -171,10 +176,10 @@ A running total of what your usage would have cost at metered **pay-as-you-go AP
 pricing**, computed per model. The dashed line is your subscription price
 (`--subscription-price`, default `$22`).
 
-**This is not a bill.** A Claude Pro/Max subscription isn't charged per token — it
-gives you rate-limited usage for a flat fee. This chart answers a different question:
-"roughly how much API-equivalent value am I getting for that flat price?" When the
-line is above the dashed one, you've used more than the subscription's price in
+**This is not a bill.** A Claude Pro, Max or Ultra subscription isn't charged per token
+— it gives you rate-limited usage for a flat fee. This chart answers a different
+question: "roughly how much API-equivalent value am I getting for that flat price?" When
+the line is above the dashed one, you've used more than the subscription's price in
 API-equivalent terms.
 
 **Where do the prices come from, and do I have to keep them up to date?** No. The meter
@@ -189,6 +194,9 @@ heard of is priced from the same records instead of showing $0.
 A line under the chart says what happened for each model:
 
 - **confirmed** — the built-in prices already matched Claude Code's figures (within 3%).
+- **consistent with Claude Code's records** — some of that model's requests can be billed
+  at a higher rate (see below) and the records don't say how many were, so they can only
+  confirm that the total falls in the right range.
 - **corrected** (e.g. `Sonnet 5 ×1.30`) — they didn't, and the estimate was adjusted by
   that factor.
 - **priced from Claude Code's cost records** — the model isn't in the built-in table at
@@ -199,12 +207,22 @@ A line under the chart says what happened for each model:
   table is used as is.
 - **no known price, so counted as $0** — neither source knows the model.
 
-How accurate is it? Over all the history on the machine this was built on, the built-in
-table alone lands within 1% of Claude Code's own total (Opus about 2.5% high, all of it
-from one session), and over the last week it matches exactly. The correction is one
-factor per model, so totals agree with Claude Code's, but a stretch with an unusual mix —
-a burst of cache writes, say — can be off by a little. After a price change the factor is
-an average of old and new usage until the last 8 days are all at the new price.
+Each response is priced from what its own log entry says, not just its token counts:
+
+- **Cache writes** cost 1.25× the input price when cached for 5 minutes and 2× for 1 hour.
+  On a subscription Claude Code uses 1 hour for your main conversation and 5 minutes for
+  subagents.
+- **Cache reads** cost 2.5%, 5% or 10% of the input price, depending on the model.
+- **Haiku 5.5** costs five times as much for a request whose prompt is over 100,000 tokens,
+  cached tokens included.
+- **Fast mode** doubles the price; US-only inference adds 10%.
+
+How accurate is it? Checked in December 2026 on the machine this was built on, the
+built-in prices reproduce Claude Code's own Opus 5.5 and Sonnet 5.5 totals to the cent.
+The correction, when one is needed, is one factor per model, so totals agree with Claude
+Code's, but a stretch with an unusual mix — a burst of cache writes, say — can be off by
+a little. After a price change the factor is an average of old and new usage until the
+last 8 days are all at the new price.
 
 Rough edges: web search is billed per request rather than per token and isn't counted.
 

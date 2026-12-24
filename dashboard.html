@@ -203,7 +203,7 @@ const RANGES = [['1m','1 min'],['15m','15 min'],['1h','1 h'],['5h','5 h'],['24h'
 // `% 3`) gave two models the same colour, which is worse than no colour: it asserts they're
 // the same model. Grey past the palette says "one of the others" instead.
 const MODEL_COLORS = ['--m1', '--m2', '--m3', '--m4', '--m5'];
-// A model's colour var is fixed by model family (`model_colors`, keyed by id, sent by the
+// A model's colour var is fixed by model line (`model_colors`, keyed by id, sent by the
 // server) rather than derived from any list position. An order-based slot (a model's index
 // in the global first-used order) used to change whenever a model aged out of the 8-day
 // retention window — a session holding a model's earliest surviving message rolling past 8
@@ -969,7 +969,7 @@ function drawTiles(d) {
 // the meter adjusted never passes for the built-in table's. The prices themselves are
 // worked out server-side (Meter._rates in token_meter.py); this only reports them.
 function costNote(d) {
-  const confirmed = [], corrected = [], derived = [], unchecked = [], unpriced = [];
+  const confirmed = [], ranged = [], corrected = [], derived = [], unchecked = [], unpriced = [];
   for (const m of d.models) {
     const p = d.pricing && d.pricing[m], name = modelLabel(m);
     if (!p) {
@@ -982,6 +982,8 @@ function costNote(d) {
       // every model; what's worth telling apart is whether the table needed correcting.
       if (Math.abs(p.factor - 1) >= 0.03) corrected.push(`${name} ×${p.factor.toFixed(2)}`);
       else confirmed.push(name);
+    } else if (p.source === 'range') {
+      ranged.push(name);
     } else if (p.source === 'derived') {
       derived.push(name);
     } else {
@@ -990,6 +992,7 @@ function costNote(d) {
   }
   const notes = [];
   if (confirmed.length) notes.push(`${confirmed.join(', ')}: prices confirmed against Claude Code's own cost records.`);
+  if (ranged.length) notes.push(`${ranged.join(', ')}: built-in table prices, consistent with Claude Code's own cost records (which don't separate requests billed at a higher rate, so they can't confirm them exactly).`);
   if (corrected.length) notes.push(`${corrected.join(', ')}: prices corrected using Claude Code's own cost records (vs. the built-in table).`);
   if (derived.length) notes.push(`${derived.join(', ')}: not in the built-in price table; priced from Claude Code's cost records.`);
   if (unchecked.length) notes.push(`${unchecked.join(', ')}: built-in table prices, no Claude Code cost records to check them against.`);
@@ -1006,7 +1009,10 @@ function renderHints(d) {
   const banners = [];
 
   const last = d.latest_request;
-  const limit = last && d.context_limits && d.context_limits[last.model];
+  // Claude Code compacts well before a 1M window is full, so where the server sends that
+  // point it is the limit that matters. Absent from an older backend (Remote toggle).
+  const compactAt = last && d.compact_windows && d.compact_windows[last.model];
+  const limit = compactAt || (last && d.context_limits && d.context_limits[last.model]);
   // Only while that request is recent: a red banner left over from yesterday's session
   // is noise, and the next request will refresh it the moment you start working again.
   if (last && limit && d.now - last.t < 3600) {
@@ -1017,7 +1023,9 @@ function renderHints(d) {
       banners.push({
         level: pct >= 0.9 ? 'crit' : 'warn',
         // "Context" alone got read as the session rate limit; say which one this is.
-        text: `Conversation context is at ${Math.round(pct * 100)}% of ${esc(modelLabel(last.model))}'s window ` +
+        text: `Conversation context is at ${Math.round(pct * 100)}% of ` +
+          (compactAt ? `Claude Code's default auto-compact window for ${esc(modelLabel(last.model))} `
+            : `${esc(modelLabel(last.model))}'s window `) +
           `(${fmt(last.ctx)} / ${fmt(limit)} tokens) — not your session limit. Consider <code>/compact</code>` +
           (pct >= 0.9 ? ' or <code>/clear</code> soon.' : ' soon.'),
       });
@@ -1029,8 +1037,8 @@ function renderHints(d) {
     banners.push({
       level: 'warn',
       text: `Cache is being rewritten often (${fmt(c15.cw)} cache-write vs ${fmt(c15.cr)} cache-read ` +
-        `tokens in the last 15 min) — switching models or <code>/clear</code> forces a full cache ` +
-        `rewrite each time; staying on one model reuses it instead.`,
+        `tokens in the last 15 min) — switching models, toggling fast mode, or coming back after ` +
+        `the cache expired re-caches the whole conversation; staying on one model reuses it instead.`,
     });
   }
 
